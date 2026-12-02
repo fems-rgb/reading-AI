@@ -107,6 +107,16 @@ class Settings:
     asr_compute_type: str
     asr_model_dir: Path
     tts_local_voice: str
+    # 角色声线：讲稿/提问/回应/自由问答/休息各自用哪种（见 voice_style.PROFILES）
+    voice_style_page: str
+    voice_style_question: str
+    voice_style_answer: str
+    voice_style_free: str
+    voice_style_rest: str
+    # 可选本地 Piper 模型目录：TTS_MODE=piper 时用，仍不出园
+    piper_bin: str
+    piper_dir: Path
+    piper_model: str
     ffmpeg_bin: str
 
     @property
@@ -147,6 +157,9 @@ def get_settings() -> Settings:
     asr_dir = Path(_text("ASR_MODEL_DIR", "models/whisper"))
     if not asr_dir.is_absolute():
         asr_dir = ROOT / asr_dir
+    piper_dir = Path(_text("PIPER_DIR", "models/piper"))
+    if not piper_dir.is_absolute():
+        piper_dir = ROOT / piper_dir
     allowed = tuple(
         item.strip().lower()
         for item in _text("ALLOWED_HOSTS").split(",")
@@ -194,6 +207,14 @@ def get_settings() -> Settings:
         asr_compute_type=_text("ASR_COMPUTE_TYPE", "int8"),
         asr_model_dir=asr_dir,
         tts_local_voice=_text("TTS_LOCAL_VOICE", ""),
+        voice_style_page=_text("VOICE_STYLE_PAGE", "storyteller"),
+        voice_style_question=_text("VOICE_STYLE_QUESTION", "fairy"),
+        voice_style_answer=_text("VOICE_STYLE_ANSWER", "bunny"),
+        voice_style_free=_text("VOICE_STYLE_FREE", "fairy"),
+        voice_style_rest=_text("VOICE_STYLE_REST", "bear"),
+        piper_bin=_text("PIPER_BIN", "piper"),
+        piper_dir=piper_dir,
+        piper_model=_text("PIPER_MODEL", "zh_CN-huayan-medium"),
         ffmpeg_bin=_text("FFMPEG_BIN", "ffmpeg"),
     )
     settings.ensure_dirs()

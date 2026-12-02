@@ -854,6 +854,34 @@ async def device_page(
     return await runtime.capture(page_no, data)
 
 
+@api.post("/device/{session_id}/shoot")
+async def device_shoot(
+    session_id: str,
+    token: str = Form(...),
+    camera: str = Form("camera:0"),
+) -> dict:
+    """开发板“页”键：服务端从本机 USB 摄像头抓一帧，直接走识图→讲稿→提问。"""
+    _device_session(session_id, token)
+    runtime = SessionRuntime.load(session_id)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="这次共读已经结束了。")
+    index = local_camera.camera_index(camera)
+    if index is None:
+        raise HTTPException(status_code=400, detail="只支持 camera:0 这种本机摄像头地址")
+    try:
+        data = await asyncio.to_thread(local_camera.capture, index)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    page_no = runtime.page_no + 1
+    try:
+        result = await runtime.capture(page_no, data)
+    except Exception as exc:  # noqa: BLE001 模型超时/服务不可用不该把 500 甩给开发板
+        raise HTTPException(
+            status_code=502, detail="这一页没看懂，可能是模型太忙，把书放正再拍一次。"
+        ) from exc
+    return {**result, "page_no": page_no, "camera": f"camera:{index}"}
+
+
 @api.post("/device/{session_id}/answer")
 async def device_answer(session_id: str, payload: dict = Body(...), token: str = "") -> dict:
     session = _device_session(session_id, token or str(payload.get("token") or ""))

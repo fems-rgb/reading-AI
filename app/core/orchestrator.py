@@ -281,7 +281,7 @@ class SessionRuntime:
             if script:
                 try:
                     read_audio = self._remember_audio(
-                        await asyncio.to_thread(speech.synthesize, script, "")
+                        await asyncio.to_thread(speech.synthesize, script, "", settings.voice_style_page)
                     )
                 except Exception:  # noqa: BLE001 讲稿只是锦上添花
                     read_audio = {}
@@ -334,7 +334,12 @@ class SessionRuntime:
         audio: dict = {}
         try:
             audio = self._remember_audio(
-                await asyncio.to_thread(speech.synthesize, "我们休息一下眼睛吧。看看窗外，眨眨眼。", "")
+                await asyncio.to_thread(
+                    speech.synthesize,
+                    "我们休息一下眼睛吧。看看窗外，眨眨眼。",
+                    "",
+                    get_settings().voice_style_rest,
+                )
             )
         except Exception:  # noqa: BLE001 提醒失败不影响共读
             audio = {}
@@ -356,7 +361,9 @@ class SessionRuntime:
         audio: dict = {}
         try:
             audio = self._remember_audio(
-                await asyncio.to_thread(speech.synthesize, DISTANCE_TEXT, "")
+                await asyncio.to_thread(
+                    speech.synthesize, DISTANCE_TEXT, "", get_settings().voice_style_rest
+                )
             )
         except Exception:  # noqa: BLE001 没合成出来就只显示文字，不影响共读
             audio = {}
@@ -375,7 +382,9 @@ class SessionRuntime:
             return
         # TTS 与“留出看画面的时间”并行：合成耗时不能加在孩子等待上
         audio_task = asyncio.ensure_future(
-            asyncio.to_thread(speech.synthesize, question["question"], "")
+            asyncio.to_thread(
+                speech.synthesize, question["question"], "", get_settings().voice_style_question
+            )
         )
         try:
             # 讲稿有多长，就等它讲完再提问（至少保留原来的看画面时间）
@@ -501,7 +510,12 @@ class SessionRuntime:
             if result.get("answer"):
                 try:
                     reply_audio = self._remember_audio(
-                        await asyncio.to_thread(speech.synthesize, result["answer"], "")
+                        await asyncio.to_thread(
+                            speech.synthesize,
+                            result["answer"],
+                            "",
+                            get_settings().voice_style_free,
+                        )
                     )
                 except Exception:  # noqa: BLE001 没合成就只显示文字
                     reply_audio = {}
@@ -514,6 +528,7 @@ class SessionRuntime:
                     str(result.get("answer") or ""),
                     asr_confidence=float(asr.get("confidence") or 0),
                     latency_ms=float(result.get("latency_ms") or 0),
+                    kind=str(result.get("kind") or ""),
                 )
 
             payload = {
@@ -521,6 +536,8 @@ class SessionRuntime:
                 "question": question,
                 "answer": result.get("answer", ""),
                 "mode": result.get("mode", ""),
+                "kind": result.get("kind", ""),
+                "kind_label": result.get("kind_label", ""),
                 "latency_ms": result.get("latency_ms", 0),
                 "turns_used": result.get("turns_used", 0),
                 "audio": reply_audio,
@@ -547,7 +564,11 @@ class SessionRuntime:
             question = (self.current or {}).get("question")
             if not question:
                 return {"ok": False, "human_hint": "这一页还没有问题，先拍一页吧。"}
-            audio = self._remember_audio(await asyncio.to_thread(speech.synthesize, question["question"], ""))
+            audio = self._remember_audio(
+                await asyncio.to_thread(
+                    speech.synthesize, question["question"], "", get_settings().voice_style_question
+                )
+            )
             self.state = "LISTENING"
             self._emit("ask", {"page_no": self.page_no, "question": question, "audio": audio, "choices": question.get("choices", [])})
             return {"ok": True}

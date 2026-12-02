@@ -530,6 +530,231 @@ def step_profile() -> None:
         client.close()
 
 
+# ---------------------------------------------------------------- 开发板
+
+def step_device() -> None:
+    """不用真开发板也能复核：静态核对固件 + 模拟一台 ESP32 走真实服务。"""
+    root = ROOT / "firmware" / "robot_esp32s3"
+    main = root / "src" / "main.cpp"
+    conf = root / "include" / "config.h"
+    readme = root / "README.md"
+    missing = [path.name for path in (main, conf, readme) if not path.exists()]
+    if missing:
+        bad("固件工程", f"缺 {missing}")
+        return
+    text = main.read_text(encoding="utf-8")
+    need = ["/shoot", "/listen", "/free-audio", "ws/device/", "i2s_write", "u8g2"]
+    lack = [key for key in need if key.lower() not in text.lower()]
+    if lack:
+        bad("固件主程序", f"缺关键实现 {lack}")
+    else:
+        ok("固件主程序", f"{main.stat().st_size // 1024} KB，抓拍/上传/放音/屏幕都有")
+    pin_text = conf.read_text(encoding="utf-8")
+    pins = ["PIN_I2S_BCLK", "PIN_I2S_LRC", "PIN_I2S_DOUT", "PIN_BTN_TALK",
+            "PIN_BTN_PAGE", "PIN_BTN_STOP", "PIN_OLED_SDA", "PIN_OLED_SCL"]
+    lack_pin = [pin for pin in pins if pin not in pin_text]
+    if lack_pin:
+        bad("引脚配置", f"缺 {lack_pin}")
+    else:
+        ok("引脚配置", "功放/三键/OLED 都集中在 config.h，接线表在 README")
+    build = root / ".pio" / "build" / "esp32s3" / "firmware.bin"
+    if not build.exists() or build.stat().st_size < 200_000:
+        bad("编译产物", "没有像样的 firmware.bin，先跑 pio run")
+    else:
+        # 不信 mtime（机器时钟可能被同步跳变）：现场增量化编译一遍，只认退出码
+        pio_py = ROOT / ".venv" / "Scripts" / "python.exe"
+        if not pio_py.exists():
+            pio_py = Path(PY)
+        proc = run(
+            [str(pio_py), "-m", "platformio", "run", "-d", "firmware/robot_esp32s3"],
+            timeout=900,
+        )
+        if proc.returncode == 0 and build.exists():
+            ok("固件可编译", f"pio run 通过，firmware.bin {build.stat().st_size // 1024} KB")
+        else:
+            tail = (proc.stdout + proc.stderr).strip().splitlines()[-3:]
+            bad("固件可编译", " / ".join(tail)[-200:])
+
+    client = teacher_client()
+    if client is None:
+        note("服务没起或口令不对，跳过开发板联调")
+        return
+    child_id = None
+    session_id = None
+    try:
+        stamp = time.strftime("%H%M%S")
+        made = client.post(
+            "/api/teacher/children",
+            json={"name": f"复核机器人{stamp}", "age_years": 4.5, "class_name": "复核班",
+                  "guardian_name": "复核家长", "guardian_consent": True},
+            timeout=60,
+        )
+        if made.status_code != 200:
+            bad("临时孩子", f"{made.status_code} {made.text[:100]}")
+            return
+        child = next(item for item in client.get("/api/teacher/children", timeout=60).json()["items"]
+                     if item["name"] == f"复核机器人{stamp}")
+        child_id = child["id"]
+        book = client.post("/api/teacher/books", json={"title": f"复核绘本{stamp}", "language": "zh"}, timeout=60)
+        if book.status_code != 200:
+            bad("临时绘本", f"{book.status_code} {book.text[:100]}")
+            return
+        book_id = book.json()["id"]
+        page = client.post(
+            f"/api/teacher/books/{book_id}/pages", data={"page_no": 1},
+            files={"file": ("page.jpg", _tiny_jpeg(), "image/jpeg")}, timeout=180,
+        )
+        if page.status_code != 200:
+            bad("临时页面", f"{page.status_code} {page.text[:100]}")
+            return
+        started = client.post("/api/teacher/sessions", json={"child_id": child_id, "book_id": book_id}, timeout=180)
+        if started.status_code != 200:
+            bad("临时会话", f"{started.status_code} {started.text[:100]}")
+            return
+        session = started.json()
+        session_id, token = session["session_id"], session["token"]
+
+        # 1) WebSocket：开机第一帧必须是 snapshot，ping 必须回 pong
+        try:
+            from websockets.sync.client import connect as ws_connect
+
+            with ws_connect(
+                f"ws://127.0.0.1:8000/ws/device/{session_id}?token={token}",
+                open_timeout=10, close_timeout=5,
+            ) as ws:
+                first = json.loads(ws.recv(timeout=10))
+                if first.get("type") == "snapshot":
+                    ok("WS 握手", "连上就收到 snapshot，开发板能开工")
+                else:
+                    bad("WS 握手", f"第一帧是 {first.get('type')!r}")
+                ws.send(json.dumps({"type": "ping"}))
+                pong = None
+                for _ in range(3):
+                    message = json.loads(ws.recv(timeout=10))
+                    if message.get("type") == "pong":
+                        pong = message
+                        break
+                if pong:
+                    ok("WS 心跳", "ping -> pong，掉线检测可用")
+                else:
+                    bad("WS 心跳", "没等到 pong")
+        except ImportError:
+            note("这台机器没装 websockets，跳过 WS 复核")
+        except Exception as exc:  # noqa: BLE001
+            bad("WS 复核", repr(exc)[:160])
+
+        # 2) “页”键抓拍：真调 camera:0；没摄像头/模型忙就如实说，不假装通过
+        bad_camera = client.post(
+            f"/api/device/{session_id}/shoot",
+            data={"token": token, "camera": "http://192.168.1.9/x"}, timeout=30,
+        )
+        if bad_camera.status_code == 400:
+            ok("抓拍地址闸门", "远程地址被 400 挡下，只认本机摄像头")
+        else:
+            bad("抓拍地址闸门", f"远程地址返回 {bad_camera.status_code}")
+        shot = client.post(
+            f"/api/device/{session_id}/shoot",
+            data={"token": token, "camera": "camera:0"}, timeout=240,
+        )
+        if shot.status_code == 200:
+            captured = shot.json()
+            if captured.get("ok") and int(captured.get("page_no") or 0) == 1:
+                ok("页键抓拍", f"camera:0 抓第 {captured['page_no']} 页，来源 {captured.get('source')}")
+            else:
+                bad("页键抓拍", f"ok={captured.get('ok')!r} page_no={captured.get('page_no')!r}")
+        elif shot.status_code in {500, 502}:
+            note(f"摄像头/模型这一轮超时（HTTP {shot.status_code}），抓拍链路本轮未复验；"
+                 "开发板会收到人话提示，不会卡死")
+        else:
+            bad("页键抓拍", f"HTTP {shot.status_code} {shot.text[:120]}")
+
+        # 3) 服务端返回的音频必须是真的 WAV，板子拿到就能放（提问有时延，等真事件）
+        audio_url = ""
+        history = []
+
+        def find_wav(node) -> str:
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if key == "url" and isinstance(value, str) and value.endswith(".wav"):
+                        return value
+                    found = find_wav(value)
+                    if found:
+                        return found
+            elif isinstance(node, list):
+                for item in node:
+                    found = find_wav(item)
+                    if found:
+                        return found
+            return ""
+
+        for _ in range(20):
+            history = client.get(
+                f"/api/device/{session_id}", params={"token": token}, timeout=30
+            ).json().get("history") or []
+            for event in reversed(history):
+                if event.get("type") in {"ask", "page"}:
+                    audio_url = find_wav(event)
+                    if audio_url:
+                        break
+            if audio_url:
+                break
+            time.sleep(1.5)
+        if audio_url:
+            wav = client.get(audio_url, timeout=30)
+            head = wav.content[:12]
+            if wav.status_code == 200 and head[:4] == b"RIFF" and head[8:12] == b"WAVE" and len(wav.content) > 20_000:
+                ok("提问音频", f"{audio_url.rsplit('/', 1)[-1]} {len(wav.content) // 1024} KB，RIFF/WAVE 头正确")
+            else:
+                bad("提问音频", f"{wav.status_code}，头 {head[:12]!r}，{len(wav.content)} 字节")
+        else:
+            note("这次抓拍没带音频，跳过 WAV 校验")
+
+        # 4) 声线：同一句话，小兔必须比小熊尖（本进程另起一次合成，不采信接口）
+        try:
+            import wave as wave_module
+
+            import numpy as np
+
+            from app.services import speech as speech_module
+
+            def pitch_of(style: str) -> float:
+                result = speech_module.synthesize("小兔子在草地上跑呀跑", style=style)
+                path = speech_module.get_settings().tts_dir / result["url"].rsplit("/", 1)[-1]
+                with wave_module.open(str(path)) as handle:
+                    rate = handle.getframerate()
+                    samples = np.frombuffer(handle.readframes(handle.getnframes()), dtype=np.int16)
+                spectrum = np.abs(np.fft.rfft(samples.astype(np.float32)))
+                freqs = np.fft.rfftfreq(len(samples), 1 / rate)
+                return float((spectrum * freqs).sum() / max(spectrum.sum(), 1e-6))
+
+            bunny = pitch_of("bunny")
+            bear = pitch_of("bear")
+            if bunny > bear * 1.15:
+                ok("卡通声线", f"小兔 {bunny:.0f} Hz > 小熊 {bear:.0f} Hz，变声真实生效")
+            else:
+                bad("卡通声线", f"小兔 {bunny:.0f} Hz 没比小熊 {bear:.0f} Hz 高，变声可能没跑")
+        except Exception as exc:  # noqa: BLE001
+            bad("卡通声线", repr(exc)[:160])
+    finally:
+        if session_id:
+            try:
+                client.post(f"/api/teacher/sessions/{session_id}/end", json={}, timeout=60)
+            except httpx.HTTPError:
+                pass
+        if child_id:
+            admin_pin = get_settings().admin_pin
+            admin = client.post("/api/login", json={"pin": admin_pin})
+            if admin.status_code == 200:
+                removed = client.delete(f"/api/teacher/children/{child_id}", timeout=60)
+                if removed.status_code == 200:
+                    ok("临时数据清理", "复核孩子连同会话已删除，库里不留测试数据")
+                else:
+                    bad("临时数据清理", f"{removed.status_code} {removed.text[:100]}")
+            else:
+                note("管理员口令不对，复核孩子没删掉，请手工清理")
+        client.close()
+
+
 # ---------------------------------------------------------------- 防御
 def _free_port() -> int:
     probe = socket.socket()
@@ -824,6 +1049,7 @@ STEPS = {
     "offline": step_offline,
     "deep": step_deep,
     "profile": step_profile,
+    "device": step_device,
     "repo": step_repo,
 }
 

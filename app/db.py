@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS free_qas (
     page_no INTEGER NOT NULL DEFAULT 0,
     question TEXT NOT NULL DEFAULT '',
     answer TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
     asr_confidence REAL DEFAULT 0,
     latency_ms REAL DEFAULT 0,
     created_at TEXT NOT NULL
@@ -295,9 +296,17 @@ def x(sql: str, params: Iterable[Any] = ()) -> int:
         return int(cur.lastrowid or 0)
 
 
+def _ensure_column(conn, table: str, column: str, ddl: str) -> None:
+    """老库平滑升级：只加列，不动已有数据。"""
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def init_db() -> None:
     with tx() as conn:
         conn.executescript(SCHEMA)
+        _ensure_column(conn, "free_qas", "kind", "TEXT NOT NULL DEFAULT ''")
         for name, body in DEFAULT_PROMPTS:
             latest = conn.execute(
                 "SELECT version, body FROM prompts WHERE name=? ORDER BY version DESC LIMIT 1",
@@ -604,11 +613,15 @@ def add_free_qa(
     answer: str,
     asr_confidence: float = 0.0,
     latency_ms: float = 0.0,
+    kind: str = "",
 ) -> int:
     return x(
-        "INSERT INTO free_qas(session_id, page_no, question, answer, asr_confidence, latency_ms, created_at)"
-        " VALUES (?,?,?,?,?,?,?)",
-        (session_id, page_no, question, answer, round(float(asr_confidence or 0), 3), round(float(latency_ms or 0), 1), now()),
+        "INSERT INTO free_qas(session_id, page_no, question, answer, kind, asr_confidence, latency_ms, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (
+            session_id, page_no, question, answer, kind or "",
+            round(float(asr_confidence or 0), 3), round(float(latency_ms or 0), 1), now(),
+        ),
     )
 
 
@@ -659,11 +672,16 @@ def reading_profile(child_id: int, days: int = 14) -> dict:
         (child_id, f"-{int(days)} days"),
     )
     recent = q(
-        "SELECT f.question, f.answer, f.page_no, f.created_at, b.title AS book_title"
+        "SELECT f.question, f.answer, f.page_no, f.created_at, f.kind, b.title AS book_title"
         " FROM free_qas f JOIN sessions s ON s.id=f.session_id JOIN books b ON b.id=s.book_id"
         " WHERE s.child_id=? ORDER BY f.id DESC LIMIT 6",
         (child_id,),
     )
+    curious_row = q1(
+        "SELECT COUNT(*) AS n FROM free_qas f JOIN sessions s ON s.id=f.session_id"
+        " WHERE s.child_id=? AND f.kind IN ('imaginative','off_topic')",
+        (child_id,),
+    ) or {}
     pages = int(totals.get("pages") or 0)
     answered = int(totals.get("answered") or 0)
     return {
@@ -677,6 +695,7 @@ def reading_profile(child_id: int, days: int = 14) -> dict:
         "understood_yes": int(totals.get("understood_yes") or 0),
         "understood_partial": int(totals.get("understood_partial") or 0),
         "free_questions": int(free_row.get("n") or 0),
+        "curious_questions": int(curious_row.get("n") or 0),
         "books": books,
         "daily": daily,
         "recent_questions": recent,

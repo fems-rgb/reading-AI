@@ -124,7 +124,7 @@ def test_distance_reminder_is_fixed_text_and_counted(monkeypatch):
     """距离提醒只接受固定文案；次数真实计数，传别的 kind 一律拒绝。"""
     monkeypatch.setattr(
         "app.core.orchestrator.speech.synthesize",
-        lambda text, voice: {"url": "/media/tts/test-distance.wav", "mode": "stub"},
+        lambda text, voice="", style="": {"url": "/media/tts/test-distance.wav", "mode": "stub"},
     )
     runtime = SessionRuntime(
         session={"id": "test-remind"},

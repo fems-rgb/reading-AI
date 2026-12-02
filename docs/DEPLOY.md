@@ -101,7 +101,21 @@ http://<这台电脑的局域网 IP>:8000
 `camera:1`、`camera:2` 对应第 2、3 个摄像头。占用中的摄像头会报
 “摄像头打开失败”，关掉占用它的软件（微信、相机等）再试。
 
-## 5. 备份与恢复
+## 5. 实体开发板（ESP32-S3-N16R8）
+
+电脑上的服务不变，开发板通过局域网接入当“身体”：
+
+1. 按 [firmware/robot_esp32s3/README.md](../firmware/robot_esp32s3/README.md) 的接线表接好
+   MAX98357A、三键和 OLED；
+2. 改 `include/config.h`：WiFi、`SERVER_HOST`（这台电脑的局域网 IP）、`SESSION_ID`/`SESSION_TOKEN`
+   （教师端开始共读后，“机器人端链接”里能抄到）；
+3. 编译刷机：`.venv\Scripts\python.exe -m platformio run -d firmware/robot_esp32s3 -t upload`。
+
+开发板协议：`WS /ws/device/{会话id}?token=` 收事件与音频；按“页”调
+`POST /api/device/{会话id}/shoot`（只接受 `camera:N` 本机摄像头，远程地址一律 400）；
+按住“说”上传 WAV 到 `/listen`，长按走 `/free-audio`。
+
+## 6. 备份与恢复
 
 ```powershell
 # 备份 data/ 和 .env 到 backups\reading-ai-时间戳.zip，保留最近 14 份
@@ -116,7 +130,7 @@ scripts\install.ps1 -BackupAt 20:00
 
 恢复：停服务 → 解压覆盖 `data/` 与 `.env` → 启动。
 
-## 6. 卸载自启 / 换端口
+## 7. 卸载自启 / 换端口
 
 - 取消自启：删除“启动”目录里的 `绘本阅读AI.lnk`
   （`shell:startup` 可打开该目录）。
@@ -130,10 +144,13 @@ scripts\install.ps1 -BackupAt 20:00
 - 阅读档案：教师端「阅读档案」选孩子就能看页数/绘本/时长/回应/提问，数据全从
   `turns/sessions/free_qas` 直查聚合；接口是 `GET /api/teacher/reading/{孩子id}?days=14`，
   复核用 `python _tools\recheck.py profile`（会拿接口数字回 SQLite 对账）。
+- 卡通声线：`.env` 的 `VOICE_STYLE_PAGE/QUESTION/ANSWER/FREE/REST` 决定讲稿、提问、回应各用哪种声音
+  （storyteller/bunny/bear/robot/fairy/panda），变声失败自动退回原声；想用 Piper 把 `TTS_MODE` 改成
+  `piper` 并放好 `models/piper/<名字>.onnx`，没装模型会明确报“本地 Piper 模型没装”，不会静默降级。
 - 关掉某个引擎：把对应 `*_MODE` 改为 `stub` 会退回确定性规则（首页会提示演示模式），
   一般不建议在验收/生产环境这么做。
 
-## 7. 常见问题
+## 8. 常见问题
 
 | 现象 | 原因与处理 |
 | --- | --- |

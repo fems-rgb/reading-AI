@@ -26,6 +26,7 @@ import numpy as np
 from .. import guard
 from ..config import get_settings
 from ..utils import short_hash
+from . import voice_style
 
 SAMPLE_RATE = 16000
 
@@ -71,16 +72,64 @@ def _tone_wav(text: str) -> bytes:
     return buffer.getvalue()
 
 
-def synthesize(text: str, voice: str = "") -> dict:
+def synthesize(text: str, voice: str = "", style: str = "") -> dict:
+    """合成一句语音；style 是角色声线（见 voice_style.PROFILES）。
+
+    原声按 (voice, text) 缓存；变声结果再按 style 单独缓存。变声失败就退回
+    原声并在返回值里带 style_error，不让孩子听不到声音。
+    """
     settings = get_settings()
     text = (text or "").strip()
     voice = voice or settings.tts_voice
+    style = voice_style.normalize(style)
     if not text:
         return {"url": "", "duration": 0.0, "mode": "none"}
+
+    key = short_hash(f"style:{style}:{voice}:{text}")
+    path: Path = settings.tts_dir / f"{key}.wav"
+    if style != "storyteller" and path.exists():
+        audio = path.read_bytes()
+        return {
+            "url": f"/media/tts/{key}.wav",
+            "duration": _wav_duration(audio),
+            "mode": "cached+style",
+            "text": text,
+            "style": style,
+        }
+
+    result = _synthesize_base(text, voice, settings)
+    if style == "storyteller":
+        return {**result, "style": "storyteller"}
+
+    base_path = settings.tts_dir / f"{key_from_url(result.get('url') or '')}.wav"
+    if not base_path.is_file():
+        return {**result, "style": "storyteller", "style_error": "找不到原声音频"}
+    try:
+        with _STYLE_LOCK:
+            if not path.exists():
+                path.write_bytes(
+                    voice_style.apply(style, base_path.read_bytes(), settings.ffmpeg_bin)
+                )
+    except RuntimeError as exc:
+        return {**result, "style": "storyteller", "style_error": str(exc)[:120]}
+    audio = path.read_bytes()
+    return {
+        "url": f"/media/tts/{key}.wav",
+        "duration": _wav_duration(audio),
+        "mode": f"{result.get('mode', '')}+style",
+        "text": text,
+        "style": style,
+    }
+
+
+def _synthesize_base(text: str, voice: str, settings) -> dict:
+    """按 TTS_MODE 走本机/HTTP/演示；角色变声在外层统一做。"""
     if settings.tts_mode == "local":
         return _synthesize_local(text, voice)
     if settings.tts_mode == "http":
         return _synthesize_http(text, voice)
+    if settings.tts_mode == "piper":
+        return _synthesize_piper(text, voice)
     key = short_hash(f"{voice}:{text}")
     path: Path = settings.tts_dir / f"{key}.wav"
     if not path.exists():
@@ -92,6 +141,38 @@ def synthesize(text: str, voice: str = "") -> dict:
         "mode": "stub",
         "text": text,
     }
+
+
+def _synthesize_piper(text: str, voice: str) -> dict:
+    """本地 Piper：模型放 models/piper/<name>.onnx，合成时不联网。"""
+    settings = get_settings()
+    name = (voice or settings.piper_model).strip()
+    model = settings.piper_dir / (name if name.endswith(".onnx") else f"{name}.onnx")
+    if not model.is_file():
+        raise RuntimeError(f"本地 Piper 模型没装：{model}")
+    key = short_hash(f"piper:{name}:{text}")
+    path = settings.tts_dir / f"{key}.wav"
+    if not path.exists():
+        command = [settings.piper_bin, "--model", str(model), "--output_file", str(path)]
+        try:
+            subprocess.run(
+                command, input=text.encode("utf-8"), check=True,
+                capture_output=True, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"Piper 合成失败：检查 {settings.piper_bin} 是否已安装") from exc
+    audio = path.read_bytes() if path.exists() else b""
+    if not audio:
+        raise RuntimeError("Piper 没有生成音频")
+    return {
+        "url": f"/media/tts/{key}.wav",
+        "duration": _wav_duration(audio),
+        "mode": "piper",
+        "text": text,
+    }
+
+
+_STYLE_LOCK = threading.Lock()
 
 
 _TTS_LOCK = threading.Lock()

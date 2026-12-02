@@ -346,7 +346,9 @@ async def handle_answer(
             facts, turn.get("question") or "", text, age, confidence
         )
 
-    reply_audio = await asyncio.to_thread(speech.synthesize, understanding["reply"], "")
+    reply_audio = await asyncio.to_thread(
+        speech.synthesize, understanding["reply"], "", settings.voice_style_answer
+    )
     db.update_turn(
         turn["id"],
         answer_text=text,
@@ -374,12 +376,66 @@ FREE_SYSTEM = (
     "用 1-2 句、每句不超过 15 个字、孩子听得懂的简体中文回答。"
     "只能依据给这一页的内容回答；页里没有的细节不编，可以邀请孩子一起看看图画或翻到下一页。"
     "孩子追问时就顺着刚才说过的话往下说，不要整段重复上一句回答。"
+    "孩子的问题可能天马行空、不合常理，先判断再回答："
+    "answerable=这一页能回答；imaginative=想象/假装/玩笑；off_topic=跟绘本无关；"
+    "unanswerable=确实不知道；unsafe=吓人、暴力、成人内容。"
+    "imaginative/off_topic 先用一句俏皮话接住，再邀请看看图画；unsafe 不回答并温和转回绘本；"
     "不出现英文、拼音、编号、markdown、表情符号；不讲恐怖、暴力、成人内容。"
-    '只输出一个 JSON 对象：{"answer": "……"}。'
+    '只输出一个 JSON 对象：{"kind": "answerable", "answer": "……"}。'
 )
+
+QUESTION_KINDS = {
+    "answerable": "认真回答",
+    "imaginative": "奇思妙想",
+    "off_topic": "跑题了",
+    "unanswerable": "答不上来",
+    "unsafe": "不宜回答",
+}
 
 # 孩子会听到的话，这几类一律不进回调
 _FREE_UNSAFE = ("死", "血", "杀", "尸", "鬼", "恐怖", "暴力", "自杀", "裸", "性器官")
+
+# 想象类：孩子把绘本和动画/假装游戏混在一起，这不是错误，可以顺着玩一下
+_FANTASY = (
+    "外星人", "超人", "魔法", "恐龙", "奥特曼", "怪兽", "会飞", "变成",
+    "仙女", "妖怪", "假装", "梦里", "如果", "假如",
+)
+
+_FREE_TEMPLATES = {
+    "answerable": "我们一起看看图画里有什么，好吗？",
+    "imaginative": "你的想法真有趣！我们看看图画里是不是这样。",
+    "off_topic": "这个问题真好，我们先看看这一页，再一起想。",
+    "unanswerable": "这个我也答不上来，我们翻到下一页找找看。",
+    "unsafe": "这个问题我们不讲，我们看看小兔子在做什么吧。",
+}
+
+
+def classify_question(question: str, script: str = "") -> str:
+    """模型不可用时的救急分类：先拦不适龄，再认想象，最后才判跑题。"""
+    import re
+
+    q = (question or "").strip()
+    if not q:
+        return "answerable"
+    if any(word in q for word in _FREE_UNSAFE):
+        return "unsafe"
+    if any(word in q for word in _FANTASY):
+        return "imaginative"
+    if re.search(r"(如果|假如|要是|能不能让|可不可以让|会不会变成)", q):
+        return "imaginative"
+    if script:
+        def bigrams(text: str) -> set[str]:
+            return {
+                text[i:i + 2]
+                for i in range(len(text) - 1)
+                if all("\u4e00" <= ch <= "\u9fff" for ch in text[i:i + 2])
+            }
+
+        shared = bigrams(script) & bigrams(q)
+        pronouns = ("它", "他", "她", "这个", "这里", "刚才", "这一页")
+        if not shared and not any(word in q for word in pronouns):
+            return "off_topic"
+    return "answerable"
 
 
 def _clean_free_answer(text: str) -> str:
@@ -417,9 +473,13 @@ async def answer_free(
     question = (question or "").strip()
     age = int(child.get("age_months") or 48)
     if not question:
-        return {"ok": False, "question": "", "answer": "我没听清，再说一遍好吗？", "mode": "guard", "latency_ms": 0}
+        return {
+            "ok": False, "question": "", "answer": "我没听清，再说一遍好吗？",
+            "mode": "guard", "kind": "", "kind_label": "", "latency_ms": 0,
+        }
 
     answer, mode = "", "rule"
+    kind = classify_question(question, script)
     llm = LocalLLM()
     if llm.enabled:
         # 只带最近两条有效问答，且标上当时的页号：换了页模型能分清哪句属于哪页
@@ -442,12 +502,19 @@ async def answer_free(
             data, _meta = await asyncio.wait_for(
                 asyncio.to_thread(llm.chat_json, FREE_SYSTEM, user, 0.5), timeout=timeout
             )
+            kind = str((data or {}).get("kind") or "").strip().lower()
+            if kind not in QUESTION_KINDS:
+                kind = classify_question(question, script)
             answer = _clean_free_answer(str((data or {}).get("answer") or ""))
             mode = "llm" if answer else "gate"
         except Exception:  # 模型超时/没启用都不得让孩子干等
             answer = ""
+    # 不适龄的问题，即使模型给了回答也不放出去
+    if kind == "unsafe":
+        answer = _FREE_TEMPLATES["unsafe"]
+        mode = "guard"
     if not answer:
-        answer = "这个问题问得真好，我们再看看这一页，一起找找答案。" if "为什么" in question else "我们一起看看图画里有什么，好吗？"
+        answer = _FREE_TEMPLATES.get(kind, _FREE_TEMPLATES["answerable"])
         mode = "rule"
 
     latency = (time.perf_counter() - started) * 1000
@@ -455,7 +522,9 @@ async def answer_free(
         tracer.record("free_qa", latency, provider=mode, model="llm")
     return {
         "ok": True, "question": question, "answer": answer, "mode": mode,
-        "latency_ms": round(latency), "turns_used": len(recent) if llm.enabled and question else 0,
+        "latency_ms": round(latency), "kind": kind,
+        "kind_label": QUESTION_KINDS.get(kind, ""),
+        "turns_used": len(recent) if llm.enabled and question else 0,
     }
 
 

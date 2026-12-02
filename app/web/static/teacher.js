@@ -108,15 +108,23 @@ async function loadProfile() {
     document.getElementById('pf-answered').textContent = data.pages ? `${data.answered_ratio}%` : '–';
     document.getElementById('pf-understood').textContent = data.pages ? `${data.understood_yes}/${data.pages}` : '–';
     document.getElementById('pf-free').textContent = data.free_questions;
+    document.getElementById('pf-free').title = data.curious_questions
+      ? `其中 ${data.curious_questions} 个是奇思妙想或跑题的问题`
+      : '都是和绘本相关的问题';
     renderDaily(data.daily || []);
     document.getElementById('pf-books-list').innerHTML = (data.books || []).map((book) => `
       <div class="item">
         <div class="title">《${escapeHtml(book.title)}》</div>
         <div class="body">${book.pages} 页 · 最近一次 ${escapeHtml((book.last_at || '').slice(0, 16))}</div>
       </div>`).join('') || '<div class="empty">这本书还没有被读过。</div>';
+    const KIND_LABELS = {imaginative: '奇思妙想', off_topic: '跑题了', unsafe: '不宜回答', unanswerable: '答不上来'};
+    const kindTag = (kind) => {
+      const label = KIND_LABELS[kind];
+      return label ? ` <span style="font-size:11px;padding:1px 6px;border-radius:8px;background:#fdf1e3;color:#9a6a2f">${label}</span>` : '';
+    };
     document.getElementById('pf-questions').innerHTML = (data.recent_questions || []).map((item) => `
       <div class="item">
-        <div class="title">问：${escapeHtml(item.question)}</div>
+        <div class="title">问：${escapeHtml(item.question)}${kindTag(item.kind)}</div>
         <div class="body">第 ${item.page_no} 页《${escapeHtml(item.book_title || '')}》 · 小读答：${escapeHtml(item.answer)}</div>
       </div>`).join('') || '<div class="empty">孩子还没主动提问过。共读时点【🙋 问一句】就能问。</div>';
   } catch (error) {
